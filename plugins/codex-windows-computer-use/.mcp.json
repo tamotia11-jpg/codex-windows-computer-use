@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "windows-computer-use": {
+      "command": "python",
+      "args": [
+        "./mcp/server.py"
+      ]
+    }
+  }
+}

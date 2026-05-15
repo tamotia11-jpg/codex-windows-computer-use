@@ -1,0 +1,34 @@
+{
+  "name": "codex-windows-computer-use",
+  "version": "0.3.0",
+  "description": "Local Windows computer-use tools for Codex: screen capture with visible cursor overlay, window inspection, cursor movement, clicks, scrolling, and keyboard input.",
+  "author": {
+    "name": "Atharv"
+  },
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "computer-use",
+    "mcp",
+    "windows",
+    "cursor",
+    "automation"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Windows Computer Use",
+    "shortDescription": "Control Windows with a Codex-operated cursor and keyboard.",
+    "longDescription": "Adds a local MCP server that lets Codex inspect the screen with a visible cursor overlay, move the cursor, click, scroll, type text, and send key combinations on Windows.",
+    "developerName": "Atharv",
+    "category": "developer-tools",
+    "capabilities": [
+      "mcp",
+      "desktop-automation",
+      "computer-control",
+      "screen-capture",
+      "window-inspection"
+    ],
+    "defaultPrompt": "Use Windows Computer Use when a task requires interacting with visible desktop apps that do not expose a better API."
+  }
+}
