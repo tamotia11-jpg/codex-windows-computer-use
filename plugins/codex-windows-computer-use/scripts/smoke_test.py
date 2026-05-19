@@ -8,6 +8,7 @@ import base64
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -89,8 +90,17 @@ def main() -> int:
         action="store_true",
         help="Also capture and validate a PNG screenshot region around the cursor.",
     )
+    parser.add_argument(
+        "--timing",
+        action="store_true",
+        help="Print MCP startup, tool-list, and first-screenshot timings.",
+    )
     args = parser.parse_args()
 
+    startup_started = time.perf_counter()
+    startup_ms = 0.0
+    tools_list_ms = 0.0
+    first_screenshot_ms: float | None = None
     with McpClient() as client:
         initialized = client.request(
             "initialize",
@@ -102,20 +112,28 @@ def main() -> int:
         )
         assert initialized["serverInfo"]["name"] == "windows-computer-use"
         client.notify("notifications/initialized")
+        startup_ms = (time.perf_counter() - startup_started) * 1000
 
+        tools_list_started = time.perf_counter()
         listed = client.request("tools/list")
         tool_names = {tool["name"] for tool in listed["tools"]}
+        tools_list_ms = (time.perf_counter() - tools_list_started) * 1000
         expected = {
             "get_screen_info",
             "get_cursor_position",
             "screenshot",
             "get_active_window",
             "list_windows",
+            "list_apps",
+            "get_app_state",
+            "focus_app",
             "move_cursor",
             "click",
+            "perform_secondary_action",
             "drag",
             "scroll",
             "type_text",
+            "set_value",
             "press_key",
             "hotkey",
             "open_start_menu",
@@ -123,6 +141,12 @@ def main() -> int:
         }
         missing = expected - tool_names
         assert not missing, f"missing tools: {sorted(missing)}"
+        forbidden_top_level_schema_keys = {"oneOf", "anyOf", "allOf", "enum", "not"}
+        for tool in listed["tools"]:
+            schema = tool["inputSchema"]
+            assert schema.get("type") == "object", f"{tool['name']} schema must be a top-level object"
+            forbidden = forbidden_top_level_schema_keys & schema.keys()
+            assert not forbidden, f"{tool['name']} schema has forbidden top-level keys: {sorted(forbidden)}"
 
         screen_info = content_json(call_tool(client, "get_screen_info"))
         assert screen_info["virtualScreen"]["width"] > 0
@@ -136,6 +160,20 @@ def main() -> int:
         windows = content_json(call_tool(client, "list_windows", {"limit": 5}))
         assert isinstance(windows["windows"], list)
 
+        apps = content_json(call_tool(client, "list_apps", {"limit": 5}))
+        assert isinstance(apps["apps"], list)
+
+        app_state_result = call_tool(
+            client,
+            "get_app_state",
+            {"includeScreenshot": False, "maxElements": 10},
+        )
+        app_state = app_state_result["structuredContent"]
+        assert "window" in app_state
+        assert isinstance(app_state["elements"], list)
+        assert app_state["elements"]
+        assert app_state["elements"][0]["elementIndex"] == 0
+
         if args.screenshot:
             screen = screen_info["virtualScreen"]
             cursor = screen_info["cursor"]
@@ -145,7 +183,9 @@ def main() -> int:
             y = max(screen["y"], min(cursor["y"] - height // 2, screen["y"] + screen["height"] - height))
             region = {"x": x, "y": y, "width": width, "height": height}
 
+            first_screenshot_started = time.perf_counter()
             image_result = call_tool(client, "screenshot", region)
+            first_screenshot_ms = (time.perf_counter() - first_screenshot_started) * 1000
             image = next(item for item in image_result["content"] if item.get("type") == "image")
             metadata = next(json.loads(item["text"]) for item in image_result["content"] if item.get("type") == "text")
             image_png = base64.b64decode(image["data"])
@@ -160,6 +200,23 @@ def main() -> int:
             assert shot["bytes"] == len(png)
             assert shot["cursorOverlay"] is True
             assert shot["cursorOverlayVisible"] is True
+
+            state_image_result = call_tool(
+                client,
+                "get_app_state",
+                {"includeScreenshot": True, "maxElements": 5},
+            )
+            state_image = next(item for item in state_image_result["content"] if item.get("type") == "image")
+            state_png = base64.b64decode(state_image["data"])
+            assert state_image["mimeType"] == "image/png"
+            assert state_png.startswith(b"\x89PNG\r\n\x1a\n")
+            assert state_image_result["structuredContent"]["screenshot"]["bytes"] == len(state_png)
+
+    if args.timing:
+        print(f"startup_initialize_ms={startup_ms:.1f}")
+        print(f"tools_list_ms={tools_list_ms:.1f}")
+        if first_screenshot_ms is not None:
+            print(f"first_screenshot_ms={first_screenshot_ms:.1f}")
 
     print("windows-computer-use smoke test passed")
     return 0
