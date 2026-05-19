@@ -13,7 +13,6 @@ import ctypes
 import json
 import os
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -54,6 +53,13 @@ VK_MENU = 0x12
 VK_LWIN = 0x5B
 MONITORINFOF_PRIMARY = 0x00000001
 CCHDEVICENAME = 32
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SW_RESTORE = 9
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
+PS_SOLID = 0
+NULL_BRUSH = 5
+GDIPLUS_OK = 0
 
 
 ULONG_PTR = wintypes.WPARAM
@@ -129,6 +135,24 @@ class MONITORINFOEXW(ctypes.Structure):
     ]
 
 
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class GDIPLUSSTARTUPINPUT(ctypes.Structure):
+    _fields_ = [
+        ("GdiplusVersion", ctypes.c_uint32),
+        ("DebugEventCallback", ctypes.c_void_p),
+        ("SuppressBackgroundThread", wintypes.BOOL),
+        ("SuppressExternalCodecs", wintypes.BOOL),
+    ]
+
+
 MONITORENUMPROC = ctypes.WINFUNCTYPE(
     wintypes.BOOL,
     wintypes.HMONITOR,
@@ -174,8 +198,53 @@ user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintyp
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.IsWindowVisible.argtypes = (wintypes.HWND,)
 user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+user32.IsWindowEnabled.restype = wintypes.BOOL
 user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
 user32.EnumWindows.restype = wintypes.BOOL
+user32.EnumChildWindows.argtypes = (wintypes.HWND, WNDENUMPROC, wintypes.LPARAM)
+user32.EnumChildWindows.restype = wintypes.BOOL
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetDlgCtrlID.argtypes = (wintypes.HWND,)
+user32.GetDlgCtrlID.restype = ctypes.c_int
+
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = (
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+)
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+user32.GetDC.argtypes = (wintypes.HWND,)
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+user32.ReleaseDC.restype = ctypes.c_int
+
+
+PNG_ENCODER_CLSID = GUID(
+    0x557CF406,
+    0x1A04,
+    0x11D3,
+    (ctypes.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E),
+)
+
+_gdi32: ctypes.WinDLL | None = None
+_gdi32_ready = False
+_gdiplus: ctypes.WinDLL | None = None
+_gdiplus_ready = False
+_gdiplus_token = ULONG_PTR()
+_process_path_cache: dict[int, str | None] = {}
+_element_cache: dict[str, dict[int, dict[str, Any]]] = {}
 
 
 KEY_ALIASES = {
@@ -231,6 +300,158 @@ def fail_if_false(result: Any, action: str) -> None:
     if not result:
         code = ctypes.get_last_error()
         raise RuntimeError(f"{action} failed with Windows error {code}")
+
+
+def colorref(red: int, green: int, blue: int) -> int:
+    return red | (green << 8) | (blue << 16)
+
+
+def init_gdi32() -> ctypes.WinDLL:
+    global _gdi32, _gdi32_ready
+    if _gdi32 is None:
+        _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    if not _gdi32_ready:
+        _gdi32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+        _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        _gdi32.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+        _gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+        _gdi32.SelectObject.argtypes = (wintypes.HDC, ctypes.c_void_p)
+        _gdi32.SelectObject.restype = ctypes.c_void_p
+        _gdi32.BitBlt.argtypes = (
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        )
+        _gdi32.BitBlt.restype = wintypes.BOOL
+        _gdi32.DeleteDC.argtypes = (wintypes.HDC,)
+        _gdi32.DeleteDC.restype = wintypes.BOOL
+        _gdi32.DeleteObject.argtypes = (ctypes.c_void_p,)
+        _gdi32.DeleteObject.restype = wintypes.BOOL
+        _gdi32.CreatePen.argtypes = (ctypes.c_int, ctypes.c_int, wintypes.DWORD)
+        _gdi32.CreatePen.restype = ctypes.c_void_p
+        _gdi32.GetStockObject.argtypes = (ctypes.c_int,)
+        _gdi32.GetStockObject.restype = ctypes.c_void_p
+        _gdi32.Ellipse.argtypes = (
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        )
+        _gdi32.Ellipse.restype = wintypes.BOOL
+        _gdi32.MoveToEx.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+        _gdi32.MoveToEx.restype = wintypes.BOOL
+        _gdi32.LineTo.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+        _gdi32.LineTo.restype = wintypes.BOOL
+        _gdi32_ready = True
+    return _gdi32
+
+
+def init_gdiplus() -> ctypes.WinDLL:
+    global _gdiplus, _gdiplus_ready, _gdiplus_token
+    if _gdiplus is None:
+        _gdiplus = ctypes.WinDLL("gdiplus", use_last_error=True)
+    if not _gdiplus_ready:
+        _gdiplus.GdiplusStartup.argtypes = (
+            ctypes.POINTER(ULONG_PTR),
+            ctypes.POINTER(GDIPLUSSTARTUPINPUT),
+            ctypes.c_void_p,
+        )
+        _gdiplus.GdiplusStartup.restype = ctypes.c_uint32
+        _gdiplus.GdipCreateBitmapFromHBITMAP.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        _gdiplus.GdipCreateBitmapFromHBITMAP.restype = ctypes.c_uint32
+        _gdiplus.GdipSaveImageToFile.argtypes = (
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(GUID),
+            ctypes.c_void_p,
+        )
+        _gdiplus.GdipSaveImageToFile.restype = ctypes.c_uint32
+        _gdiplus.GdipDisposeImage.argtypes = (ctypes.c_void_p,)
+        _gdiplus.GdipDisposeImage.restype = ctypes.c_uint32
+
+        startup_input = GDIPLUSSTARTUPINPUT(1, None, False, False)
+        token = ULONG_PTR()
+        status = _gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup_input), None)
+        if status != GDIPLUS_OK:
+            raise RuntimeError(f"GdiplusStartup failed with status {status}")
+        _gdiplus_token = token
+        _gdiplus_ready = True
+    return _gdiplus
+
+
+def gdiplus_check(status: int, action: str) -> None:
+    if status != GDIPLUS_OK:
+        raise RuntimeError(f"{action} failed with GDI+ status {status}")
+
+
+def bitmap_to_png_bytes(bitmap: ctypes.c_void_p) -> bytes:
+    gdiplus = init_gdiplus()
+    image = ctypes.c_void_p()
+    gdiplus_check(gdiplus.GdipCreateBitmapFromHBITMAP(bitmap, None, ctypes.byref(image)), "GdipCreateBitmapFromHBITMAP")
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            output_path = tmp.name
+        try:
+            gdiplus_check(
+                gdiplus.GdipSaveImageToFile(image, output_path, ctypes.byref(PNG_ENCODER_CLSID), None),
+                "GdipSaveImageToFile",
+            )
+            with open(output_path, "rb") as handle:
+                return handle.read()
+        finally:
+            try:
+                os.remove(output_path)
+            except OSError:
+                pass
+    finally:
+        gdiplus.GdipDisposeImage(image)
+
+
+def draw_cursor_pen(dc: wintypes.HDC, color: int, width: int, x: int, y: int, half: int) -> None:
+    gdi32 = init_gdi32()
+    pen = gdi32.CreatePen(PS_SOLID, width, color)
+    fail_if_false(pen, "CreatePen")
+    old_pen = gdi32.SelectObject(dc, pen)
+    try:
+        gdi32.Ellipse(dc, x - half, y - half, x + half, y + half)
+        gdi32.MoveToEx(dc, x - half, y, None)
+        gdi32.LineTo(dc, x + half, y)
+        gdi32.MoveToEx(dc, x, y - half, None)
+        gdi32.LineTo(dc, x, y + half)
+    finally:
+        if old_pen:
+            gdi32.SelectObject(dc, old_pen)
+        gdi32.DeleteObject(pen)
+
+
+def draw_cursor_overlay(dc: wintypes.HDC, region: dict[str, int], cursor: dict[str, int], cursor_size: int) -> None:
+    x = int(cursor["x"]) - int(region["x"])
+    y = int(cursor["y"]) - int(region["y"])
+    if x < 0 or y < 0 or x >= int(region["width"]) or y >= int(region["height"]):
+        return
+
+    gdi32 = init_gdi32()
+    null_brush = gdi32.GetStockObject(NULL_BRUSH)
+    old_brush = gdi32.SelectObject(dc, null_brush)
+    half = max(4, min(48, int(cursor_size) // 2))
+    try:
+        draw_cursor_pen(dc, colorref(0, 0, 0), 5, x, y, half)
+        draw_cursor_pen(dc, colorref(255, 255, 255), 3, x, y, half)
+        draw_cursor_pen(dc, colorref(0, 120, 255), 2, x, y, half)
+    finally:
+        if old_brush:
+            gdi32.SelectObject(dc, old_brush)
 
 
 def send_inputs(inputs: list[INPUT]) -> None:
@@ -364,18 +585,105 @@ def window_class_name(hwnd: wintypes.HWND) -> str:
     return buffer.value
 
 
+def process_path(pid: int) -> str | None:
+    if pid in _process_path_cache:
+        return _process_path_cache[pid]
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        _process_path_cache[pid] = None
+        return None
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            value = buffer.value
+        else:
+            value = None
+        _process_path_cache[pid] = value
+        return value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_name(pid: int) -> str | None:
+    path = process_path(pid)
+    if not path:
+        return None
+    return os.path.basename(path)
+
+
+def normalize_hwnd(value: Any) -> wintypes.HWND:
+    if isinstance(value, int):
+        return wintypes.HWND(value)
+    text = str(value).strip()
+    if text.lower().startswith("0x"):
+        return wintypes.HWND(int(text, 16))
+    return wintypes.HWND(int(text))
+
+
+def hwnd_int(hwnd: wintypes.HWND | int) -> int:
+    value = getattr(hwnd, "value", hwnd)
+    return int(value or 0)
+
+
+def hwnd_to_hex(hwnd: wintypes.HWND | int) -> str:
+    return hex(hwnd_int(hwnd))
+
+
+def rect_is_useful(bounds: dict[str, int]) -> bool:
+    return bounds["width"] > 0 and bounds["height"] > 0
+
+
+def element_role(class_name: str) -> str:
+    normalized = class_name.casefold()
+    if "button" in normalized:
+        return "button"
+    if normalized in {"edit", "richedit20w", "richedit50w"} or "edit" in normalized:
+        return "text_field"
+    if "combobox" in normalized:
+        return "combo_box"
+    if "listview" in normalized or "listbox" in normalized:
+        return "list"
+    if "treeview" in normalized:
+        return "tree"
+    if "tab" in normalized:
+        return "tab_group"
+    if "toolbar" in normalized:
+        return "toolbar"
+    if normalized == "static":
+        return "text"
+    if "menu" in normalized:
+        return "menu"
+    return "control"
+
+
+def element_actions(role: str) -> list[str]:
+    actions = ["click"]
+    if role in {"text_field", "combo_box"}:
+        actions.extend(["set_value", "type_text"])
+    if role in {"list", "tree", "toolbar", "tab_group"}:
+        actions.append("scroll")
+    return actions
+
+
 def window_info(hwnd: wintypes.HWND) -> dict[str, Any]:
     rect = RECT()
     fail_if_false(user32.GetWindowRect(hwnd, ctypes.byref(rect)), "GetWindowRect")
     pid = wintypes.DWORD()
     thread_id = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    pid_value = int(pid.value)
     return {
-        "hwnd": hex(int(hwnd)),
+        "hwnd": hwnd_to_hex(hwnd),
         "title": window_text(hwnd),
         "className": window_class_name(hwnd),
-        "pid": int(pid.value),
+        "pid": pid_value,
+        "processId": pid_value,
+        "processName": process_name(pid_value),
+        "processPath": process_path(pid_value),
         "threadId": int(thread_id),
         "visible": bool(user32.IsWindowVisible(hwnd)),
+        "enabled": bool(user32.IsWindowEnabled(hwnd)),
         "bounds": rect_to_dict(rect),
     }
 
@@ -409,6 +717,282 @@ def list_windows(visible_only: bool = True, include_untitled: bool = False, limi
 
     fail_if_false(user32.EnumWindows(callback, 0), "EnumWindows")
     return windows
+
+
+def list_apps(visible_only: bool = True, limit: int = 50) -> list[dict[str, Any]]:
+    grouped: dict[int, dict[str, Any]] = {}
+    for window in list_windows(visible_only=visible_only, include_untitled=False, limit=200):
+        pid = int(window.get("pid") or 0)
+        if not pid:
+            continue
+        app = grouped.setdefault(
+            pid,
+            {
+                "name": window.get("processName") or window.get("title") or f"pid:{pid}",
+                "processId": pid,
+                "pid": pid,
+                "processName": window.get("processName"),
+                "processPath": window.get("processPath"),
+                "running": True,
+                "windows": [],
+            },
+        )
+        app["windows"].append(
+            {
+                "hwnd": window["hwnd"],
+                "title": window.get("title", ""),
+                "className": window.get("className", ""),
+                "bounds": window.get("bounds"),
+                "visible": window.get("visible", False),
+            }
+        )
+
+    apps = list(grouped.values())
+    apps.sort(key=lambda item: (str(item.get("name") or "").casefold(), int(item.get("pid") or 0)))
+    return apps[: max(1, min(100, limit))]
+
+
+def window_matches_query(window: dict[str, Any], query: str) -> bool:
+    needle = query.casefold()
+    process = str(window.get("processName") or "")
+    process_stem = os.path.splitext(process)[0]
+    haystacks = [
+        str(window.get("title") or ""),
+        str(window.get("className") or ""),
+        process,
+        process_stem,
+        str(window.get("processPath") or ""),
+    ]
+    return any(needle in value.casefold() for value in haystacks if value)
+
+
+def find_window(args: dict[str, Any], *, allow_active_default: bool = False) -> wintypes.HWND:
+    if "hwnd" in args and args["hwnd"] not in (None, ""):
+        return normalize_hwnd(args["hwnd"])
+
+    if allow_active_default and not any(key in args for key in ("app", "pid", "processId", "titleContains")):
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            return wintypes.HWND(hwnd)
+
+    windows = list_windows(visible_only=True, include_untitled=True, limit=200)
+    pid = args.get("pid", args.get("processId"))
+    if pid not in (None, ""):
+        target_pid = int(pid)
+        windows = [window for window in windows if int(window.get("pid") or 0) == target_pid]
+
+    title_contains = str(args.get("titleContains", "")).strip()
+    if title_contains:
+        needle = title_contains.casefold()
+        windows = [window for window in windows if needle in str(window.get("title") or "").casefold()]
+
+    app = str(args.get("app", "")).strip()
+    if app:
+        windows = [window for window in windows if window_matches_query(window, app)]
+
+    if not windows:
+        selector = {key: args.get(key) for key in ("app", "pid", "processId", "titleContains", "hwnd") if key in args}
+        raise ValueError(f"No visible window matched {selector}")
+
+    def score(window: dict[str, Any]) -> tuple[int, int]:
+        title = str(window.get("title") or "")
+        bounds = window.get("bounds") or {}
+        area = int(bounds.get("width") or 0) * int(bounds.get("height") or 0)
+        titled = 1 if title else 0
+        return (titled, area)
+
+    windows.sort(key=score, reverse=True)
+    return normalize_hwnd(windows[0]["hwnd"])
+
+
+def activate_window(hwnd: wintypes.HWND) -> None:
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.1)
+    user32.SetForegroundWindow(hwnd)
+
+
+def clamp_region_to_virtual_screen(bounds: dict[str, int]) -> dict[str, int]:
+    screen = get_virtual_screen()
+    left = max(bounds["left"], screen["x"])
+    top = max(bounds["top"], screen["y"])
+    right = min(bounds["right"], screen["x"] + screen["width"])
+    bottom = min(bounds["bottom"], screen["y"] + screen["height"])
+    if right <= left or bottom <= top:
+        return screen
+    return {
+        "x": left,
+        "y": top,
+        "width": right - left,
+        "height": bottom - top,
+        "left": left,
+        "top": top,
+        "right": right,
+        "bottom": bottom,
+    }
+
+
+def control_element(hwnd: wintypes.HWND, index: int) -> dict[str, Any]:
+    rect = RECT()
+    fail_if_false(user32.GetWindowRect(hwnd, ctypes.byref(rect)), "GetWindowRect")
+    bounds = rect_to_dict(rect)
+    class_name = window_class_name(hwnd)
+    role = "window" if index == 0 else element_role(class_name)
+    name = window_text(hwnd)
+    center = {
+        "x": bounds["left"] + max(0, bounds["width"]) // 2,
+        "y": bounds["top"] + max(0, bounds["height"]) // 2,
+    }
+    return {
+        "elementIndex": index,
+        "element_index": index,
+        "hwnd": hwnd_to_hex(hwnd),
+        "name": name,
+        "role": role,
+        "className": class_name,
+        "controlId": int(user32.GetDlgCtrlID(hwnd)),
+        "enabled": bool(user32.IsWindowEnabled(hwnd)),
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+        "bounds": bounds,
+        "center": center,
+        "actions": element_actions(role),
+    }
+
+
+def enumerate_window_elements(
+    root_hwnd: wintypes.HWND,
+    *,
+    max_elements: int = 100,
+    include_invisible: bool = False,
+    include_empty: bool = False,
+) -> list[dict[str, Any]]:
+    max_elements = max(1, min(500, max_elements))
+    elements: list[dict[str, Any]] = []
+
+    def maybe_add(hwnd: wintypes.HWND) -> None:
+        if len(elements) >= max_elements:
+            return
+        if not include_invisible and not user32.IsWindowVisible(hwnd):
+            return
+        try:
+            candidate = control_element(hwnd, len(elements))
+        except RuntimeError:
+            return
+        if not rect_is_useful(candidate["bounds"]):
+            return
+        if not include_empty and candidate["elementIndex"] != 0 and not candidate["name"]:
+            class_name = str(candidate.get("className") or "").casefold()
+            if not any(token in class_name for token in ("button", "edit", "combo", "list", "tree", "tab", "toolbar")):
+                return
+        elements.append(candidate)
+
+    maybe_add(root_hwnd)
+
+    @WNDENUMPROC
+    def callback(hwnd: wintypes.HWND, _data: wintypes.LPARAM) -> bool:
+        maybe_add(hwnd)
+        return len(elements) < max_elements
+
+    user32.EnumChildWindows(root_hwnd, callback, 0)
+    _element_cache[hwnd_to_hex(root_hwnd)] = {int(item["elementIndex"]): item for item in elements}
+    return elements
+
+
+def get_window_state(
+    args: dict[str, Any],
+    *,
+    include_screenshot: bool = True,
+    cache_elements: bool = True,
+) -> dict[str, Any]:
+    hwnd = find_window(args, allow_active_default=True)
+    if bool(args.get("activate", False)):
+        activate_window(hwnd)
+        time.sleep(0.1)
+
+    window = window_info(hwnd)
+    elements = enumerate_window_elements(
+        hwnd,
+        max_elements=int(args.get("maxElements", 100)),
+        include_invisible=bool(args.get("includeInvisible", False)),
+        include_empty=bool(args.get("includeEmpty", False)),
+    )
+    if not cache_elements:
+        _element_cache.pop(window["hwnd"], None)
+
+    state: dict[str, Any] = {
+        "window": window,
+        "app": {
+            "name": window.get("processName") or window.get("title"),
+            "processName": window.get("processName"),
+            "processPath": window.get("processPath"),
+            "processId": window.get("pid"),
+            "pid": window.get("pid"),
+        },
+        "elements": elements,
+        "elementCount": len(elements),
+        "cursor": get_cursor(),
+    }
+    if include_screenshot:
+        region = clamp_region_to_virtual_screen(window["bounds"])
+        state["screenshot"] = {
+            "mimeType": "image/png",
+            "region": region,
+            "cursorOverlay": bool(args.get("includeCursor", True)),
+        }
+    return state
+
+
+def format_element_line(element: dict[str, Any]) -> str:
+    name = str(element.get("name") or "").replace("\n", " ").strip()
+    if len(name) > 120:
+        name = name[:117] + "..."
+    bounds = element.get("bounds") or {}
+    center = element.get("center") or {}
+    label = f' "{name}"' if name else ""
+    return (
+        f"[{element['elementIndex']}] {element.get('role', 'control')}{label} "
+        f"class={element.get('className') or ''} "
+        f"center=({center.get('x')},{center.get('y')}) "
+        f"bounds=({bounds.get('left')},{bounds.get('top')},{bounds.get('width')}x{bounds.get('height')})"
+    )
+
+
+def format_app_state_text(state: dict[str, Any]) -> str:
+    window = state["window"]
+    lines = [
+        "Windows app state",
+        f"Window: {window.get('title') or '(untitled)'}",
+        f"Process: {window.get('processName') or 'unknown'} pid={window.get('pid')} hwnd={window.get('hwnd')}",
+        f"Class: {window.get('className') or 'unknown'}",
+        "Elements:",
+    ]
+    lines.extend(format_element_line(element) for element in state.get("elements", []))
+    return "\n".join(lines)
+
+
+def resolve_element(args: dict[str, Any]) -> tuple[wintypes.HWND, dict[str, Any]]:
+    if "elementIndex" not in args and "element_index" not in args:
+        raise ValueError("elementIndex is required for element-targeted actions")
+    index = int(args.get("elementIndex", args.get("element_index")))
+    root_hwnd = find_window(args, allow_active_default=True)
+    root_key = hwnd_to_hex(root_hwnd)
+    cached = _element_cache.get(root_key, {})
+    if index not in cached:
+        elements = enumerate_window_elements(
+            root_hwnd,
+            max_elements=int(args.get("maxElements", 100)),
+            include_invisible=bool(args.get("includeInvisible", False)),
+            include_empty=bool(args.get("includeEmpty", False)),
+        )
+        cached = {int(item["elementIndex"]): item for item in elements}
+    if index not in cached:
+        raise ValueError(f"elementIndex {index} was not found for window {root_key}")
+    return root_hwnd, cached[index]
+
+
+def move_to_element(element: dict[str, Any]) -> None:
+    center = element.get("center") or {}
+    set_cursor(int(center["x"]), int(center["y"]))
 
 
 def vk_for_key(key: str) -> int:
@@ -508,77 +1092,48 @@ def capture_screenshot_png(
     cursor: dict[str, int] | None = None,
     cursor_size: int = 28,
 ) -> bytes:
-    # PowerShell gives us a dependency-free bridge to System.Drawing without
-    # requiring Pillow or writing GDI bitmap encoding code by hand.
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        output_path = tmp.name
-
-    escaped = output_path.replace("'", "''")
     left = int(region["x"])
     top = int(region["y"])
     width = int(region["width"])
     height = int(region["height"])
-    cursor_x = int(cursor["x"]) if cursor is not None else 0
-    cursor_y = int(cursor["y"]) if cursor is not None else 0
-    draw_cursor = "$true" if cursor is not None else "$false"
     cursor_size = max(8, min(96, int(cursor_size)))
-    script = f"""
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$bitmap = New-Object System.Drawing.Bitmap {width}, {height}
-$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-$graphics.CopyFromScreen({left}, {top}, 0, 0, $bitmap.Size)
-if ({draw_cursor}) {{
-    $cursorX = {cursor_x} - {left}
-    $cursorY = {cursor_y} - {top}
-    if ($cursorX -ge 0 -and $cursorX -lt {width} -and $cursorY -ge 0 -and $cursorY -lt {height}) {{
-        $size = {cursor_size}
-        $half = [Math]::Floor($size / 2)
-        $blackPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::Black), 5
-        $whitePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), 3
-        $accentPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 0, 120, 255)), 2
-        $shadowBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(130, 0, 0, 0))
-        $graphics.FillEllipse($shadowBrush, $cursorX - $half + 2, $cursorY - $half + 2, $size, $size)
-        $graphics.DrawEllipse($blackPen, $cursorX - $half, $cursorY - $half, $size, $size)
-        $graphics.DrawEllipse($whitePen, $cursorX - $half, $cursorY - $half, $size, $size)
-        $graphics.DrawLine($blackPen, $cursorX - $half, $cursorY, $cursorX + $half, $cursorY)
-        $graphics.DrawLine($blackPen, $cursorX, $cursorY - $half, $cursorX, $cursorY + $half)
-        $graphics.DrawLine($accentPen, $cursorX - $half, $cursorY, $cursorX + $half, $cursorY)
-        $graphics.DrawLine($accentPen, $cursorX, $cursorY - $half, $cursorX, $cursorY + $half)
-        $blackPen.Dispose()
-        $whitePen.Dispose()
-        $accentPen.Dispose()
-        $shadowBrush.Dispose()
-    }}
-}}
-$bitmap.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
-$graphics.Dispose()
-$bitmap.Dispose()
-"""
-    try:
-        subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=20,
-        )
-        with open(output_path, "rb") as handle:
-            return handle.read()
-    finally:
-        try:
-            os.remove(output_path)
-        except OSError:
-            pass
 
+    gdi32 = init_gdi32()
+    screen_dc = user32.GetDC(None)
+    fail_if_false(screen_dc, "GetDC")
+    mem_dc = None
+    bitmap = None
+    old_bitmap = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        fail_if_false(mem_dc, "CreateCompatibleDC")
+
+        bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+        fail_if_false(bitmap, "CreateCompatibleBitmap")
+
+        old_bitmap = gdi32.SelectObject(mem_dc, bitmap)
+        fail_if_false(old_bitmap, "SelectObject")
+
+        if not gdi32.BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY | CAPTUREBLT):
+            fail_if_false(
+                gdi32.BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY),
+                "BitBlt",
+            )
+
+        if cursor is not None:
+            draw_cursor_overlay(mem_dc, region, cursor, cursor_size)
+
+        fail_if_false(gdi32.SelectObject(mem_dc, old_bitmap), "SelectObject")
+        old_bitmap = None
+        return bitmap_to_png_bytes(bitmap)
+    finally:
+        if old_bitmap and mem_dc:
+            gdi32.SelectObject(mem_dc, old_bitmap)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(None, screen_dc)
 
 def content_text(value: Any) -> list[dict[str, str]]:
     if not isinstance(value, str):
@@ -670,24 +1225,107 @@ def tool_list_windows(args: dict[str, Any]) -> dict[str, Any]:
     return {"windows": windows}
 
 
+def tool_list_apps(args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "apps": list_apps(
+            visible_only=bool(args.get("visibleOnly", True)),
+            limit=int(args.get("limit", 50)),
+        ),
+        "activeWindow": get_active_window(),
+    }
+
+
+def tool_get_app_state(args: dict[str, Any]) -> dict[str, Any]:
+    include_screenshot = bool(args.get("includeScreenshot", True))
+    include_cursor = bool(args.get("includeCursor", True))
+    cursor_size = max(8, min(96, int(args.get("cursorSize", 28))))
+    state = get_window_state(args, include_screenshot=include_screenshot)
+    content: list[dict[str, Any]] = [{"type": "text", "text": format_app_state_text(state)}]
+
+    if include_screenshot:
+        region = state["screenshot"]["region"]
+        cursor = get_cursor()
+        cursor_visible = (
+            include_cursor
+            and region["x"] <= cursor["x"] < region["x"] + region["width"]
+            and region["y"] <= cursor["y"] < region["y"] + region["height"]
+        )
+        png = capture_screenshot_png(region, cursor if include_cursor else None, cursor_size)
+        encoded = base64.b64encode(png).decode("ascii")
+        state["screenshot"].update(
+            {
+                "bytes": len(png),
+                "cursor": cursor,
+                "cursorOverlay": include_cursor,
+                "cursorOverlayVisible": cursor_visible,
+                "cursorOverlaySize": cursor_size if include_cursor else 0,
+            }
+        )
+        content.append({"type": "image", "data": encoded, "mimeType": "image/png"})
+
+    return content_result(content, state)
+
+
+def tool_focus_app(args: dict[str, Any]) -> dict[str, Any]:
+    hwnd = find_window(args, allow_active_default=False)
+    activate_window(hwnd)
+    time.sleep(max(0, min(2000, int(args.get("waitMs", 100)))) / 1000)
+    return {"focused": True, "window": window_info(hwnd), "activeWindow": get_active_window()}
+
+
 def tool_move_cursor(args: dict[str, Any]) -> dict[str, Any]:
     set_cursor(int(args["x"]), int(args["y"]))
     return get_cursor()
 
 
 def tool_click(args: dict[str, Any]) -> dict[str, Any]:
-    if "x" in args and "y" in args:
+    target: dict[str, Any] | None = None
+    if "elementIndex" in args or "element_index" in args:
+        root_hwnd, target = resolve_element(args)
+        activate_window(root_hwnd)
+        move_to_element(target)
+    elif "x" in args and "y" in args:
         set_cursor(int(args["x"]), int(args["y"]))
     click_button(args.get("button", "left"), bool(args.get("double", False)))
-    return {"cursor": get_cursor(), "clicked": True}
+    return {"cursor": get_cursor(), "clicked": True, "element": target}
+
+
+def tool_perform_secondary_action(args: dict[str, Any]) -> dict[str, Any]:
+    target: dict[str, Any] | None = None
+    if "elementIndex" in args or "element_index" in args:
+        root_hwnd, target = resolve_element(args)
+        activate_window(root_hwnd)
+        move_to_element(target)
+    elif "x" in args and "y" in args:
+        set_cursor(int(args["x"]), int(args["y"]))
+    click_button("right", False)
+    return {"cursor": get_cursor(), "secondaryAction": True, "element": target}
 
 
 def tool_drag(args: dict[str, Any]) -> dict[str, Any]:
-    if "fromX" in args and "fromY" in args:
+    drag_args = dict(args)
+    if "fromElementIndex" in drag_args:
+        from_args = dict(args)
+        from_args["elementIndex"] = from_args.pop("fromElementIndex")
+        root_hwnd, element = resolve_element(from_args)
+        activate_window(root_hwnd)
+        move_to_element(element)
+    elif "fromX" in args and "fromY" in args:
         set_cursor(int(args["fromX"]), int(args["fromY"]))
+
+    if "toElementIndex" in drag_args:
+        to_args = dict(args)
+        to_args["elementIndex"] = to_args.pop("toElementIndex")
+        root_hwnd, element = resolve_element(to_args)
+        activate_window(root_hwnd)
+        center = element["center"]
+        drag_args["toX"] = center["x"]
+        drag_args["toY"] = center["y"]
+    if "toX" not in drag_args or "toY" not in drag_args:
+        raise ValueError("drag requires toX/toY or toElementIndex")
     drag_to_value(
-        int(args["toX"]),
-        int(args["toY"]),
+        int(drag_args["toX"]),
+        int(drag_args["toY"]),
         args.get("button", "left"),
         int(args.get("durationMs", 250)),
         int(args.get("steps", 20)),
@@ -696,7 +1334,12 @@ def tool_drag(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_scroll(args: dict[str, Any]) -> dict[str, Any]:
-    if "x" in args and "y" in args:
+    target: dict[str, Any] | None = None
+    if "elementIndex" in args or "element_index" in args:
+        root_hwnd, target = resolve_element(args)
+        activate_window(root_hwnd)
+        move_to_element(target)
+    elif "x" in args and "y" in args:
         set_cursor(int(args["x"]), int(args["y"]))
     if "amount" not in args and "clicks" not in args:
         raise ValueError("scroll requires amount or clicks")
@@ -704,15 +1347,40 @@ def tool_scroll(args: dict[str, Any]) -> dict[str, Any]:
     horizontal = bool(args.get("horizontal", False))
     flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
     send_inputs([mouse_input(flag, amount * 120)])
-    return {"cursor": get_cursor(), "scrolled": amount}
+    return {"cursor": get_cursor(), "scrolled": amount, "element": target}
 
 
 def tool_type_text(args: dict[str, Any]) -> dict[str, Any]:
+    target: dict[str, Any] | None = None
+    if "elementIndex" in args or "element_index" in args:
+        root_hwnd, target = resolve_element(args)
+        activate_window(root_hwnd)
+        move_to_element(target)
+        click_button("left", False)
+    elif any(key in args for key in ("app", "hwnd", "pid", "processId", "titleContains")):
+        activate_window(find_window(args, allow_active_default=True))
     type_text_value(str(args.get("text", "")), int(args.get("intervalMs", 0)))
-    return {"typed": len(str(args.get("text", "")))}
+    return {"typed": len(str(args.get("text", ""))), "element": target}
+
+
+def tool_set_value(args: dict[str, Any]) -> dict[str, Any]:
+    target: dict[str, Any] | None = None
+    if "elementIndex" in args or "element_index" in args:
+        root_hwnd, target = resolve_element(args)
+        activate_window(root_hwnd)
+        move_to_element(target)
+        click_button("left", False)
+    elif any(key in args for key in ("app", "hwnd", "pid", "processId", "titleContains")):
+        activate_window(find_window(args, allow_active_default=True))
+    if bool(args.get("clear", True)):
+        hotkey_value(["ctrl", "a"])
+    type_text_value(str(args.get("text", "")), int(args.get("intervalMs", 0)))
+    return {"set": len(str(args.get("text", ""))), "element": target}
 
 
 def tool_press_key(args: dict[str, Any]) -> dict[str, Any]:
+    if any(key in args for key in ("app", "hwnd", "pid", "processId", "titleContains")):
+        activate_window(find_window(args, allow_active_default=True))
     press_key_value(
         str(args["key"]),
         int(args.get("presses", 1)),
@@ -725,6 +1393,8 @@ def tool_hotkey(args: dict[str, Any]) -> dict[str, Any]:
     keys = args.get("keys", [])
     if not isinstance(keys, list):
         raise ValueError("keys must be an array")
+    if any(key in args for key in ("app", "hwnd", "pid", "processId", "titleContains")):
+        activate_window(find_window(args, allow_active_default=True))
     hotkey_value([str(key) for key in keys])
     return {"hotkey": keys}
 
@@ -742,6 +1412,30 @@ def tool_wait(args: dict[str, Any]) -> dict[str, Any]:
 
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+APP_SELECTOR_PROPERTIES: dict[str, Any] = {
+    "app": {
+        "type": "string",
+        "description": "Window/app selector matched against title, class, process name, or executable path.",
+    },
+    "hwnd": {"type": "string", "description": "Top-level window handle, e.g. 0x123456."},
+    "pid": {"type": "integer", "description": "Process id. Alias: processId."},
+    "processId": {"type": "integer", "description": "Process id. Alias: pid."},
+    "titleContains": {"type": "string", "description": "Substring matched against the window title."},
+}
+
+ELEMENT_SELECTOR_PROPERTIES: dict[str, Any] = {
+    **APP_SELECTOR_PROPERTIES,
+    "elementIndex": {
+        "type": "integer",
+        "description": "Element index from get_app_state. Alias: element_index.",
+    },
+    "element_index": {
+        "type": "integer",
+        "description": "Element index from get_app_state. Alias: elementIndex.",
+    },
+}
 
 
 TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
@@ -821,6 +1515,60 @@ TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
         },
         tool_list_windows,
     ),
+    "list_apps": (
+        "List running visible desktop apps grouped by process, with their top-level windows.",
+        {
+            "type": "object",
+            "properties": {
+                "visibleOnly": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 50},
+            },
+            "additionalProperties": False,
+        },
+        tool_list_apps,
+    ),
+    "get_app_state": (
+        "Get an app/window state snapshot: window metadata, indexed child controls, and a window screenshot.",
+        {
+            "type": "object",
+            "properties": {
+                **APP_SELECTOR_PROPERTIES,
+                "activate": {
+                    "type": "boolean",
+                    "description": "Bring the matched window to the foreground before capturing state.",
+                    "default": False,
+                },
+                "includeScreenshot": {"type": "boolean", "default": True},
+                "includeCursor": {"type": "boolean", "default": True},
+                "cursorSize": {"type": "integer", "default": 28},
+                "maxElements": {
+                    "type": "integer",
+                    "description": "Maximum indexed controls to return, clamped to 1-500.",
+                    "default": 100,
+                },
+                "includeInvisible": {"type": "boolean", "default": False},
+                "includeEmpty": {
+                    "type": "boolean",
+                    "description": "Include unnamed child controls that are normally hidden from the compact element list.",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+        tool_get_app_state,
+    ),
+    "focus_app": (
+        "Bring a matched app/window to the foreground.",
+        {
+            "type": "object",
+            "properties": {
+                **APP_SELECTOR_PROPERTIES,
+                "waitMs": {"type": "integer", "default": 100},
+            },
+            "additionalProperties": False,
+        },
+        tool_focus_app,
+    ),
     "move_cursor": (
         "Move the cursor to absolute virtual-screen coordinates.",
         {
@@ -835,10 +1583,11 @@ TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
         tool_move_cursor,
     ),
     "click": (
-        "Click at the current cursor position, or move to x/y and click.",
+        "Click at the current cursor, x/y, or an elementIndex from get_app_state.",
         {
             "type": "object",
             "properties": {
+                **ELEMENT_SELECTOR_PROPERTIES,
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "button": {
@@ -852,45 +1601,61 @@ TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
         },
         tool_click,
     ),
-    "drag": (
-        "Drag from the current cursor position or fromX/fromY to toX/toY.",
+    "perform_secondary_action": (
+        "Right-click at the current cursor, x/y, or an elementIndex from get_app_state.",
         {
             "type": "object",
             "properties": {
+                **ELEMENT_SELECTOR_PROPERTIES,
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+        tool_perform_secondary_action,
+    ),
+    "drag": (
+        "Drag from the current cursor, fromX/fromY, or fromElementIndex to toX/toY or toElementIndex.",
+        {
+            "type": "object",
+            "properties": {
+                **APP_SELECTOR_PROPERTIES,
                 "fromX": {"type": "integer"},
                 "fromY": {"type": "integer"},
                 "toX": {"type": "integer"},
                 "toY": {"type": "integer"},
+                "fromElementIndex": {"type": "integer"},
+                "toElementIndex": {"type": "integer"},
                 "button": {"type": "string", "enum": ["left"], "default": "left"},
                 "durationMs": {"type": "integer", "default": 250},
                 "steps": {"type": "integer", "default": 20},
             },
-            "required": ["toX", "toY"],
             "additionalProperties": False,
         },
         tool_drag,
     ),
     "scroll": (
-        "Scroll at the current cursor position, or move to x/y and scroll. Positive amount scrolls up; negative scrolls down.",
+        "Scroll at the current cursor, x/y, or an elementIndex from get_app_state. Positive amount scrolls up; negative scrolls down.",
         {
             "type": "object",
             "properties": {
+                **ELEMENT_SELECTOR_PROPERTIES,
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "amount": {"type": "integer"},
                 "clicks": {"type": "integer"},
                 "horizontal": {"type": "boolean", "default": False},
             },
-            "anyOf": [{"required": ["amount"]}, {"required": ["clicks"]}],
             "additionalProperties": False,
         },
         tool_scroll,
     ),
     "type_text": (
-        "Type Unicode text into the focused control.",
+        "Type Unicode text into the focused control or an elementIndex from get_app_state.",
         {
             "type": "object",
             "properties": {
+                **ELEMENT_SELECTOR_PROPERTIES,
                 "text": {"type": "string"},
                 "intervalMs": {"type": "integer", "default": 0},
             },
@@ -899,11 +1664,27 @@ TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
         },
         tool_type_text,
     ),
+    "set_value": (
+        "Click/focus a target control, optionally clear it, and type a replacement value.",
+        {
+            "type": "object",
+            "properties": {
+                **ELEMENT_SELECTOR_PROPERTIES,
+                "text": {"type": "string"},
+                "clear": {"type": "boolean", "default": True},
+                "intervalMs": {"type": "integer", "default": 0},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        tool_set_value,
+    ),
     "press_key": (
         "Press a single key one or more times. Supports letters, digits, arrows, enter, tab, escape, delete, function keys, and common modifiers.",
         {
             "type": "object",
             "properties": {
+                **APP_SELECTOR_PROPERTIES,
                 "key": {"type": "string"},
                 "presses": {"type": "integer", "default": 1},
                 "intervalMs": {"type": "integer", "default": 25},
@@ -918,6 +1699,7 @@ TOOLS: dict[str, tuple[str, dict[str, Any], ToolHandler]] = {
         {
             "type": "object",
             "properties": {
+                **APP_SELECTOR_PROPERTIES,
                 "keys": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -989,7 +1771,7 @@ def handle_request(request: dict[str, Any]) -> None:
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "windows-computer-use",
-                    "version": "0.3.0",
+                    "version": "0.5.0",
                 },
             },
         )
